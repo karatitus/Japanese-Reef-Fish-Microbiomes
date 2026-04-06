@@ -1,0 +1,1218 @@
+#Japan 2024 Microbiome Data Analysis and Visualization
+#samples were collected in May 2024 around japan via Evans Lab members
+#extracted with ZymoBiomics miniprep kit by Kara and Sebastian in Oct 2024
+#Sequenced using 16S at IMR - received by Nov 2024
+
+######Packages#####
+#phyloseq
+if (!require("BiocManager", quietly = TRUE))
+  install.packages("BiocManager")
+BiocManager::install("phyloseq")
+#tidyverse
+install.packages("tidyverse")
+install.packages("purrr")
+install.packages("cli")
+if (!requireNamespace("devtools", quietly = TRUE)) 
+  install.packages("devtools")
+devtools::install_github("pmartinezarbizu/pairwiseAdonis")
+install.packages("DESeq2")
+install.packages("viridis")
+
+# Load required packages
+library(phyloseq)
+library(tidyverse)
+library(readxl)
+library(tibble)
+library(dplyr)
+library(cli)
+library(vegan)
+library(viridisLite)
+library(pairwiseAdonis)
+library(stringr)
+library(cowplot)
+
+######loading datasets#####
+#set working directory
+setwd("/Users/karatitus/Documents/Rice/Japan/Japan R Files")
+
+#Load data into R
+otu_mat <- read_excel("Japan24Mapping_Evans.xlsx", sheet = "OTUcounts") 
+tax_mat <- read_excel("Japan24Mapping_Evans.xlsx", sheet = "Taxonomy") 
+samples_df <- read_excel("Japan24Mapping_Evans.xlsx", sheet = "Metadata") 
+transposefull <- read_excel("Japan24Mapping_Evans.xlsx", sheet = "Transpose")
+phylo<- read_csv("bact_df_021325.csv")
+samples <- read_excel("bact_df_zero.xlsx", sheet= "shortlist")
+##start at line 151
+
+#####transformation of data#####
+# Define the row names from the OTU column (note: phyloseq objects need to have row.names)
+#takes our matrix and transforms one of its columns ("whatever is here") into the row names of the matrix
+otu_mat <- otu_mat %>%
+  tibble::column_to_rownames("otu") 
+tax_mat <- tax_mat %>% 
+  tibble::column_to_rownames("otu")
+samples_df <- samples_df %>% 
+  tibble::column_to_rownames("SampleID")
+
+# Remove samples that did not sequence well aka are just zeros
+otu_mat <- otu_mat[ , colSums(otu_mat[])>0]
+
+# Transform OTU and taxonomy tables into matrices (sample table can be left as data frame)
+otu_mat <- as.matrix(otu_mat)
+tax_mat <- as.matrix(tax_mat)
+
+# Transform to phyloseq objects
+OTU = otu_table(otu_mat, taxa_are_rows=TRUE)
+TAX = tax_table(tax_mat)
+samples = sample_data(samples_df)
+
+# Combine phyloseq objects 
+bact <- phyloseq(OTU, TAX, samples)
+
+#relative abundance plots
+# Convert to relative abundance
+bact_rel_abund <- transform_sample_counts(bact, function(x)x/sum(x)) 
+
+# Convert phyloseq object to a data frame
+bact_df <- psmelt(bact_rel_abund)
+
+#make sure data structured correctly
+str(bact_df)
+
+#removing NA data
+bact_df<-bact_df %>% filter(!is.na(Genus))
+bact_df <- bact_df %>% 
+  filter(Abundance != 0)
+
+#removing 0s data
+bact_df <- bact_df[bact_df$Abundance>0,]
+
+#removing vertebrata and termite group
+bact_df <- bact_df %>%
+  filter(!Phylum %in% c("Vertebrata", "Rs-K70_termite_group"))
+
+#changing the abundance to go from 0-100 = aka as percentage - by genus and foraging for plotting
+bact_df2 <- bact_df %>%
+  group_by(SampleGenus) %>% #or group_by(SampleGenus, SampleForaging) if want both together
+  mutate(Rel_Abund_Genus = (Abundance / sum(Abundance)) * 100) %>%
+  ungroup() %>%
+
+  group_by(SampleForaging) %>%   # Group bySampleForaging
+  mutate(Rel_Abund_Forage = (Abundance / sum(Abundance)) * 100) %>%  # Calculate relative abundance
+  ungroup()  # Ungroup to avoid issues with further calculations
+
+#above not workingg for Rel_Abund_Forage
+bact_df2 <- bact_df %>%
+  group_by(SampleForaging, SampleGenus) %>%
+  mutate(Rel_Abund_Forage = (Abundance / sum(Abundance)) * 100) %>%
+  ungroup()
+
+write.csv(bact_df, "bact_df_042325.csv")
+
+#making a dataset that combines our species that are similar together
+transpose <- read_excel("Japan24Mapping_Evans.xlsx", sheet = "Transpose")
+
+Transpose_long <- transpose %>% #getting raw data into long format
+  rename(Sample=otu) %>%
+  pivot_longer(
+    cols = -Sample,
+    names_to = "OTU",
+    values_to = "RawReads"
+  )
+
+bact_df2_joined <- bact_df2 %>% #getting rawreads added to bact_df2
+  left_join(Transpose_long, by = c("Sample", "OTU"))
+
+bact_df2_collapsed <- bact_df2_joined %>%
+  group_by(Sample, SpeciesNew) %>%
+  summarize(
+    TotalReads = sum(RawReads, na.rm = TRUE),
+    Island = first(Island),
+    SampleFamily = first(SampleFamily),
+    SampleGenus = first(SampleGenus),
+    SampleSpecies = first(SampleSpecies),
+    SampleEcology = first(SampleEcology),
+    SampleForaging = first(SampleForaging),
+    Phylum = first(Phylum),
+    Genus = first(Genus),
+    SpeciesNew = first(SpeciesNew),
+    OTUSUM = first(OTUSUM),
+    .groups = "drop"
+  )
+
+#dataset that only has bacteria
+bact <- bact_df2_collapsed %>%
+  filter(!SpeciesNew %in% c("Woesearchaeales", "Deep_Sea_Euryarchaeotic_Group(DSEG)"))
+library(writexl)
+write_xlsx(bact, "Japan24_SamplexRawReadsxInfo_BactOnly_050925.xlsx")
+
+#short format with no info
+write_xlsx(collapsedbact_df, "Japan24_SamplexBacterialColumnsRawReads_BactOnly_050925.xlsx")
+
+#reading in if starting here
+bact<-read_excel("Japan24_SamplexRawReadsxInfoLONG_BactOnly_050925.xlsx")
+
+#calculating relative abundance
+rel_abund_familyforage <- bact %>%
+  group_by(SampleGenus, SampleForaging, SpeciesNew) %>%
+  summarise(Total_Reads = sum(TotalReads, na.rm = TRUE), .groups = "drop_last") %>%
+  mutate(
+    Total_Group_Reads = sum(Total_Reads),
+    Rel_Abundance = Total_Reads / Total_Group_Reads
+  ) %>%
+  ungroup()
+
+#trying again
+rel_abund_familyforage <- rel_abund_familyforage %>%
+  group_by(SampleGenus, SampleForaging) %>%
+  mutate(Rel_Abundance_Percent = (Total_Reads / sum(Total_Reads)) * 100) %>%
+  ungroup()
+
+#getting it as a percentage
+rel_abund_familyforage <- rel_abund_familyforage %>%
+  group_by(SampleGenus, SampleForaging) %>%
+  mutate(Rel_Abundance_Percent = (Rel_Abundance / sum(Rel_Abundance)) * 100) %>%
+  ungroup()
+
+#getting count for # of samples with that bacteria in that family within foraging
+sample_presence <- bact %>% #calculate # of samples per combo
+  filter(TotalReads > 0) %>%
+  group_by(SampleGenus, SampleForaging, Genus) %>%
+  summarise(Sample_Count = n_distinct(Sample), .groups = "drop")
+
+rel_abund_familyforage <- rel_abund_familyforage %>% #join with dataset
+  left_join(sample_presence, by = c("SampleGenus", "SampleForaging", "Genus")) %>%
+  mutate(Sample_Count = replace_na(Sample_Count, 0))  # fill NAs with 0
+
+sample_totals <- bact %>% #Calculate total samples
+  distinct(Sample, SampleGenus, SampleForaging) %>%
+  group_by(SampleGenus, SampleForaging) %>%
+  summarise(Total_Samples = n(), .groups = "drop")
+
+rel_abund_familyforage <- rel_abund_familyforage %>% #joining with main dataset
+  left_join(sample_totals, by = c("SampleGenus", "SampleForaging"))
+
+rel_abund_familyforage <- rel_abund_familyforage %>%
+  left_join(
+    bact %>% select(SpeciesNew, Phylum, Genus) %>% distinct(),
+    by = "Genus",
+    relationship = "many-to-many"
+  )
+write_xlsx(rel_abund_familyforage, "Japan24_LongxRelAbundxSamplePerc_BactOnly_050925.xlsx")
+
+####plotting####
+
+##color palettes
+install.packages("randomcoloR")
+library(randomcoloR)
+library(colorspace) 
+
+custom_color <- c(
+  "Acidobacteriota" = "#000000",
+  "Bdellovibrionota" = "#440154FF",
+  "Deferribacterota" = "#482677FF",
+  "Desulfobacterota" = "#2D708EFF",
+  "Firmicutes" = "#56B4E9",
+  "NB1-j" = "#3CBB75",
+  "Planctomycetota" = "#73D055FF",
+  "Proteobacteria" = "#B8DE29FF",
+  "SAR324_Clade(Marine_group_B)" = "#FDE725FF",
+  "Spirochaetota" = "#E69F00",
+  "Verrumicrobiota" = "#CC79A7"
+)
+
+color_list <- distinctColorPalette(71)
+family_colors <- setNames(color_list, sort(unique(rel_abund_familyforage$SpeciesNew)))
+
+#whole plot with fill as Bacteria Family facetted by Foraging
+legend<-ggplot(rel_abund_familyforage, aes(x = SampleGenus, y = Rel_Abundance_Percent, fill = SpeciesNew)) +
+  geom_bar(stat = "identity") +
+  ylim(0,100) +
+  facet_wrap(~SampleForaging, scales="free_x") +
+  theme_classic() +
+  labs(title = "", x = "", y = "Relative Abundance (%)") +
+  theme(
+    legend.position = "bottom",
+    axis.text.x = element_text(size = 6, angle = 80, hjust = 1),
+    plot.title = element_text(size = 9)
+  ) +
+  scale_fill_manual(values = family_colors)
+
+legend_plot <- ggplot(rel_abund_familyforage, aes(x = SampleGenus, y = Rel_Abundance_Percent, fill = SpeciesNew)) +
+  geom_bar(stat = "identity") +
+  scale_fill_manual(values = family_colors) +
+  theme(legend.position = "right")
+
+legend_only <- get_legend(legend_plot)
+plot_grid(legend_only)
+ggsave("legend_only.png", legend_only, width = 10, height = 12, units = "in", dpi = 300)
+
+plots <- lapply(unique_samples, function(sample) {
+  df_subset <- filter(rel_abund_familyforage, SampleForaging == sample)
+  ggplot(df_subset, aes(x = SampleGenus, y = Rel_Abundance, fill = SpeciesNew)) +
+    geom_bar(stat = "identity") +
+    coord_cartesian(ylim = c(0, 100)) +  # <- safe zoom
+    theme_classic() +
+    labs(title = sample, x = "", y = "Relative Abundance (%)") +
+    theme(
+      legend.position = "none",
+      axis.text.x = element_text(size = 6, angle = 80, hjust = 1),
+      plot.title = element_text(size = 9)
+    ) +
+    scale_fill_manual(values = family_colors)
+})
+
+print(plots[[7]])
+
+install.packages("plotly")
+library(plotly)
+
+#trying to stitch figure together
+rel_abund_familyforage<- read_excel("Japan24_LongxRelAbundxSamplePerc_BactOnly_050925.xlsx")
+
+library(ggplot2)
+library(plotly)
+
+# One big faceted ggplot
+facet_plot <- ggplot(rel_abund_familyforage, 
+                     aes(x = SampleGenus, y = Rel_Abundance, fill = SpeciesNew)) +
+  geom_bar(stat = "identity") +
+  coord_cartesian(ylim = c(0, 100)) +
+  facet_wrap(~ SampleForaging) +
+  theme_classic() +
+  labs(x = "", y = "Relative Abundance (%)") +
+  theme(
+    legend.position = "none",
+    axis.text.x = element_text(size = 6, angle = 80, hjust = 1)
+  ) +
+  scale_fill_manual(values = family_colors)
+
+# Convert to interactive plotly
+facet_plotly <- ggplotly(facet_plot)
+facet_plotly
+
+
+
+##nmds plot for SampleForaging
+#preparing matrix
+#using bsimp (created in stats)
+bact_matrix <- bsimp %>%
+  column_to_rownames(var = "Sample") #converting sample id to rownames
+bact_matrix <- bact_matrix %>%
+  mutate_if(is.character, as.numeric) #making sure numeric
+bact_matrix <- bact_matrix[rowSums(bact_matrix)>0,] #remove all zero abundances
+sum(is.na(bact_matrix)) #checking for missing values
+#perform nmds
+set.seed(42)
+nmds_result<- metaMDS(bact_matrix, distance="bray", k=2, trymax=100)
+#extract nmds coordinates
+nmds_coords <- as.data.frame(scores(nmds_result, display = "sites"))
+#making metadata match
+samples_df <- read_excel("Japan24Mapping_Evans.xlsx", sheet = "Metadata")
+bactmat <- bact_matrix %>%
+  rownames_to_column(var = "SampleID")
+samples_df_matched <- samples_df %>%
+  filter(SampleID %in% bactmat$SampleID) %>%
+  distinct(SampleID, .keep_all = TRUE)
+samples_df_matched %>% count(SampleID) %>% filter(n > 1) #checking that no duplicats
+#back to nmds
+nmds_coords$SampleID <- rownames(nmds_coords)
+nmds_plot_df <- nmds_coords %>%
+  left_join(samples_df_matched, by = c("SampleID"))
+write_csv(nmds_plot_df, "Japan24_NMDSplotDF_062325.csv")
+
+nmds_plot_df %>%
+  filter(NMDS1 > 10 | NMDS1 < -10 | NMDS2 > 10 | NMDS2 < -10) %>%
+  nrow()
+nmds_plot_df %>%
+  filter(between(NMDS1, -10, 10) & between(NMDS2, -10, 10)) %>%
+  ggplot(aes(x = NMDS1, y = NMDS2, color = SampleForaging)) +
+  geom_point(size = 3) +
+  stat_ellipse(level = 0.95) +
+  theme_classic()
+
+#trying pcoa instead
+bactmat_pcoa <- bactmat %>%
+  column_to_rownames(var = "SampleID")
+bray_dist <- vegdist(bactmat_pcoa, method = "bray")
+pcoa_result <- pcoa(bray_dist)
+pcoa_coords <- as.data.frame(pcoa_result$vectors[, 1:2])  # First 2 axes
+pcoa_coords$Sample <- rownames(pcoa_coords)
+pcoa_plot_df <- pcoa_coords %>%
+  left_join(samples_df_matched, by = c("Sample" = "SampleID"))
+ggplot(pcoa_plot_df, aes(x = Axis.1, y = Axis.2, color = SampleForaging)) +
+  geom_point(size = 3) +
+  stat_ellipse(level = 0.95) +
+  labs(x = paste0("PCoA 1 (", round(pcoa_result$values$Relative_eig[1] * 100, 1), "%)"),
+       y = paste0("PCoA 2 (", round(pcoa_result$values$Relative_eig[2] * 100, 1), "%)")) +
+  theme_classic()
+round(pcoa_result$values$Relative_eig[1:2] * 100, 1) #18.7 10.5
+pcoa_result$values$Relative_eig[1:5] * 100 #checking variance
+
+
+#####general summary statistics####
+#organizing files
+otu<-read_excel("Japan24Mapping_Evans.xlsx", sheet="OTUcounts")
+tax <- read_excel("Japan24Mapping_Evans.xlsx", sheet="Taxonomy")
+bsimp <- read_excel("Japan24_SamplexBacterialColumnsRawReadsSHORT_BactOnly_050925.xlsx")
+
+gen_data <- otu %>%
+  pivot_longer(-otu, names_to="OTU", values_to = "Abundance") %>%
+  left_join(tax, by = "otu")
+
+bactshort <- rownames_to_column(bsimp_df_filt, var = "Sample")
+
+bact_data <- bactshort %>%
+  left_join(binfo_matched, by = "Sample")
+
+#number of microbes identified
+num_microbes <- ncol(clean_numeric_df)
+print(paste("Total unique microbes detected:", num_microbes)) #4587 microbes found but from 73 
+
+#which microbe has the highest total abundance
+microbe_totals <- colSums(bsimp_df_filt[,-1])
+most_abundant_microbe <- names(which.max(microbe_totals))
+print(paste("Most abundant microbe overall:", most_abundant_microbe)) #"Most abundant microbe overall: Vibrio
+
+#what percentage specifically has ..
+vibrio_samples <- gen_data %>%
+  filter(Genus == "Vibrio" & Abundance > 0) %>%
+  summarise(Sample_Count = n_distinct(OTU))
+print(vibrio_samples)
+vibrio_samples <- vibrio_samples %>%
+  mutate(Percentage = (Sample_Count / total_samples)*100)
+
+#count number of samples in which each species appears
+common_species <- gen_data %>%
+  filter(Abundance >0) %>%
+  group_by(Species) %>%
+  summarise(Sample_Count = n_distinct(OTU)) %>%
+  arrange(desc(Sample_Count)) #sort from most to least common
+head(common_species, 15)
+
+#count number by genus
+most_present_per_genus <- rel_abund_familyforage %>%
+  mutate(across(where(is.numeric), ~ ifelse(. > 0, 1, 0))) %>%  # Convert abundance to presence/absence (1/0)
+  group_by(SampleGenus) %>%
+  summarise(
+    TotalSamples = n(),  # Count total samples per family
+    across(where(is.numeric), sum, na.rm = TRUE)  # Count presence per microbe
+  ) %>%
+  pivot_longer(-c(SampleGenus, TotalSamples), names_to = "Microbe", values_to = "PresenceCount") %>%
+  mutate(Percentage = (PresenceCount / TotalSamples) * 100) %>%  # Calculate % presence
+  group_by(SampleGenus) %>%
+  arrange(desc(Percentage)) %>%  # Sort by percentage in descending order
+  slice_head(n = 5)  # Get top 5 microbes per family
+write.csv(presentgen, "Japan24_PresentMicrobesperGenus_Bacteria.csv", row.names = FALSE)
+presentgen <- read.csv("Japan24_PresentMicrobesperGenus_Bacteria.csv")
+presentgen <- presentgen %>%
+  left_join(tax, by = c("Microbe" = "otu"))
+
+write.csv(bact, "Japan24_BACTonly.csv")
+
+#count number per foraging group
+most_present_per_foraging <- bact_data %>%
+  mutate(across(where(is.numeric), ~ ifelse(. > 0, 1, 0))) %>%  # Convert abundance to presence/absence (1/0)
+  group_by(SampleForaging) %>%
+  summarise(
+    TotalSamples = n(),  # Count total samples per family
+    across(where(is.numeric), sum, na.rm = TRUE)  # Count presence per microbe
+  ) %>%
+  pivot_longer(-c(SampleForaging, TotalSamples), names_to = "Microbe", values_to = "PresenceCount") %>%
+  mutate(Percentage = (PresenceCount / TotalSamples) * 100) %>%  # Calculate % presence
+  group_by(SampleForaging) %>%
+  arrange(desc(Percentage)) %>%  # Sort by percentage in descending order
+  slice_head(n = 5)  # Get top 5 microbes per family
+write.csv(most_present_per_foraging, "Japan24_PresentBactperForaging.csv", row.names = FALSE)
+
+#count number per family
+most_present_per_family <- bact_data %>%
+  mutate(across(where(is.numeric), ~ ifelse(. > 0, 1, 0))) %>%  # Convert abundance to presence/absence (1/0)
+  group_by(SampleFamily) %>%
+  summarise(
+    TotalSamples = n(),  # Count total samples per family
+    across(where(is.numeric), sum, na.rm = TRUE)  # Count presence per microbe
+  ) %>%
+  pivot_longer(-c(SampleFamily, TotalSamples), names_to = "Microbe", values_to = "PresenceCount") %>%
+  mutate(Percentage = (PresenceCount / TotalSamples) * 100) %>%  # Calculate % presence
+  group_by(SampleFamily) %>%
+  arrange(desc(Percentage)) %>%  # Sort by percentage in descending order
+  slice_head(n = 5)  # Get top 5 microbes per family
+write.csv(most_present_per_family, "Japan24_PresentBactperFamily.csv", row.names = FALSE)
+
+#most abundance specific microbe (total) by foraging group
+merged_data <- bactshort %>%
+  left_join(binfo_matched %>% dplyr::select(Sample, SampleForaging), by="Sample")
+most_abundant_per_group <- merged_data %>%
+  group_by(SampleForaging) %>%
+  summarise(across(-Sample, sum, na.rm = TRUE)) %>%
+  pivot_longer(-SampleForaging, names_to = "Microbe", values_to = "TotalAbundance") %>%
+  group_by(SampleForaging) %>%
+  slice_max(order_by = TotalAbundance, n = 1)
+print(most_abundant_per_group)
+write.csv(most_abundant_per_group, "Japan24_AbundBactperForaging.csv", row.names=FALSE)
+
+#most abundant specific microbe (total) per fish family
+merged_data <- bactshort %>%
+  left_join(binfo_matched %>% dplyr::select(Sample, SampleFamily), by="Sample")
+most_abundant_per_family <- merged_data %>%
+  group_by(SampleFamily) %>%
+  summarise(across(where(is.numeric), sum, na.rm = TRUE)) %>%
+  pivot_longer(-SampleFamily, names_to = "Microbe", values_to = "TotalAbundance") %>%
+  group_by(SampleFamily) %>%
+  slice_max(order_by = TotalAbundance, n = 1)
+print(most_abundant_per_family)
+write.csv(most_abundant_per_family, "Japan24_AbundBactperFamily.csv", row.names = FALSE)
+
+
+
+######directed question stats#######
+
+###prepping for analyses
+
+clean_numeric_df <- collapsed_df %>% #sample as rownames, bact as columns
+  column_to_rownames("Sample")
+bsimp_df <- bsimp %>%
+  column_to_rownames("Sample")
+
+#most of these stats are multivariate so test for normality and distribution --> safe to assume our is not
+normality_results <- clean_numeric_df %>%
+  summarise(across(everything(), ~ shapiro.test(.)$p.value))
+
+normality_results_long <- normality_results %>%
+  pivot_longer(cols = everything(), names_to = "Taxon", values_to = "p_value") %>%
+  arrange(p_value) #not normally distributed
+
+which(rowSums(bsimp_df) == 0) #identify which rows have 0s
+bsimp_df_filt<- bsimp_df[rowSums(bsimp_df) > 0, ] #removing rows that are all 0s
+
+#creating distance matrix
+distance_matrix <- vegdist(bsimp_df_filt, method="bray")
+print(as.matrix(distance_matrix))
+
+#inspecting distance matrix
+range(distance_matrix)
+unique(as.vector(distance_matrix))
+
+binfo <- read_excel("binfo.xlsx") #bringing in info
+
+setdiff(binfo$Sample, rownames(bsimp_df_filt))  # checking that samples match
+setdiff(rownames(bsimp_df_filt), binfo$Sample)  # checking that samples match
+binfo %>% count(Sample) %>% filter(n > 1) #seeing if duplicates
+binfo_matched <- binfo %>% distinct(Sample, .keep_all = TRUE) #removing duplicates
+
+###to what extent do microbiomes differ across FAMILIES?
+
+#permanova
+adonis_result<-adonis2(distance_matrix~SampleFamily, data=binfo_matched, permutations = 999)
+print(adonis_result)
+
+#checking homogeneity of variance (variability within group = dispersion)
+betadisp_result<-betadisper(distance_matrix, metadata$SampleFamily)
+anova(betadisp_result)
+#significant result from this shows that differences in dispersion can bias permanova results
+
+#distance-based redundancy analysis (dbRDA) - accounts for differences in dispersion by modeling variation in the distanc ematrix directly
+dbRDA_result<-capscale(distance_matrix~SampleFamily, data=metadata)
+summary(dbRDA_result)
+anova(dbRDA_result) #test significance of dbRDA model
+anova(dbRDA_result, by = "terms")  # Tests each term in the model
+#extract site scores
+site_scores <- scores(dbRDA_result, display="sites")
+species_scores <- scores(dbRDA_result, display = "species")
+bp_scores <- scores(dbRDA_result, display = "bp")
+site_distances <- sqrt(rowSums(site_scores^2))
+species_distances <- sqrt(rowSums(species_scores^2))
+#visualizing
+threshold <- 0.5
+significant_sites <- rownames(site_scores)[site_distances > threshold]
+significant_species <- rownames(species_scores)[species_distances > threshold]
+plot(dbRDA_result, display = c("sites", "bp"), main = "Filtered dbRDA Plot")
+orditorp(dbRDA_result, display = "sites", labels = significant_sites, cex = 1, col = "blue")
+orditorp(dbRDA_result, display = "species", labels = significant_species, cex = 0.8, col = "darkgreen")
+
+#pairwise permanova
+pairwise_results0<-pairwise.adonis(distance_matrix,factors=binfo_matched$SampleFamily, p.adjust.m="BH")
+print(pairwise_results0)
+write.csv(pairwise_results0, file = "pairwise_results_family.csv", row.names = FALSE)
+
+family_list <- unique(info$SampleFamily)
+p_matrix_family <- matrix(NA, nrow=length(family_list), ncol=length(family_list), 
+                          dimnames = list(family_list, family_list))
+for (i in 1:nrow(pairwise_results0)) {
+  # Split pair names (e.g., "Scaridae vs Acanthuridae" → ["Scaridae", "Acanthuridae"])
+  pair <- strsplit(pairwise_results0$pairs[i], " vs ")[[1]]
+  
+  fam1 <- pair[1]
+  fam2 <- pair[2]
+  p_val <- pairwise_results0$p.adjusted[i]  # Use adjusted p-values
+  
+  # Assign to matrix (both upper and lower triangle)
+  p_matrix_family[fam1, fam2] <- p_val
+  p_matrix_family[fam2, fam1] <- p_val
+}
+
+# Set diagonal to 1 (self-comparison)
+diag(p_matrix_family) <- 1
+rownames(p_matrix_family) <- colnames(p_matrix_family) <- unique(info$SampleFamily)
+p_matrix_family[is.na(p_matrix_family)] <- 1 #need to replace NAs
+#converting p-values to groupings
+library(multcompView)
+groups_family <- multcompLetters(p_matrix_family)$Letters
+print(groups_family)
+
+###to what extent do microbiomes differ across FORAGING GROUPS?
+
+#permanova
+adonis_result3<-adonis2(distance_matrix~SampleForaging, data=binfo_matched, permutations = 999)
+print(adonis_result3)
+
+#pairwise permanova
+pairwise_results2<-pairwise.adonis(distance_matrix,factors=binfo_matched$SampleForaging, p.adjust.m="BH")
+print(pairwise_results2)
+write.csv(pairwise_results2, file = "pairwise_results_foraging.csv", row.names = FALSE)
+
+#get letters from pairwise
+foraging_list <- unique(info$SampleForaging)
+p_matrix_foraging <- matrix(NA, 
+                            nrow = length(foraging_list), 
+                            ncol = length(foraging_list), 
+                            dimnames = list(foraging_list, foraging_list))
+for (i in 1:nrow(pairwise_results2)) {
+  # Extract pair names and trim spaces
+  pair <- strsplit(pairwise_results2$pairs[i], " vs ")[[1]]
+  pair <- trimws(pair)  # Trim spaces from names
+  
+  if (length(pair) == 2) {  # Ensure we have two elements
+    for1 <- pair[1]
+    for2 <- pair[2]
+    p_val <- pairwise_results2$p.adjusted[i]  # Use adjusted p-values
+    
+    # Check if names exist in the matrix
+    if (for1 %in% foraging_list & for2 %in% foraging_list) {
+      p_matrix_foraging[for1, for2] <- p_val
+      p_matrix_foraging[for2, for1] <- p_val
+    }
+  }
+}
+
+# Set diagonal to 1 (self-comparison)
+diag(p_matrix_foraging) <- 1
+
+# Ensure no NA values remain
+p_matrix_foraging[is.na(p_matrix_foraging)] <- 1
+
+# Convert p-values to groupings
+groups_foraging <- multcompLetters(p_matrix_foraging)$Letters
+print(groups_foraging)
+
+#ordination plot
+library(vegan)
+library(ggplot2)
+
+ordination <- cmdscale(distance_matrix, k = 2, eig = TRUE)
+ordination_df <- as.data.frame(ordination$points)
+ordination_df$Group <- info$SampleForaging  # Add grouping
+
+ggplot(ordination_df, aes(V1, V2, color = Group)) +
+  geom_point(size = 3) +
+  stat_ellipse() +
+  labs(x = "PCoA1", y = "PCoA2") +
+  theme_classic()
+
+###to what extent do microbiomes differ WITHIN FAMILIES?
+
+#permanova
+adonis_result4<-adonis2(distance_matrix~SampleSpecies, data=binfo_matched, permutations = 999)
+print(adonis_result4)
+
+#pairwise permanova
+pairwise_results3<-pairwise.adonis(distance_matrix,factors=binfo_matched$SampleSpecies, p.adjust.m="BH")
+write.csv(pairwise_results3, file = "pairwise_results_species.csv", row.names = FALSE)
+
+###to what extent to microbiomes differ WITHIN FORAGING GROUPS?
+
+# Loop through each SampleForaging group
+foraging_groups <- unique(binfo_matched$SampleForaging)
+
+results <- lapply(foraging_groups, function(group) {
+  # Subset metadata and abundance data
+  group_samples <- binfo_matched %>%
+    filter(SampleForaging == group)
+  
+  # Skip groups with <2 families
+  if (n_distinct(group_samples$SampleFamily) < 2) {
+    return(paste("Skipped:", group, "- only one SampleFamily"))
+  }
+  
+  group_matrix <- bsimp_df_filt[rownames(bsimp_df_filt) %in% group_samples$Sample, ]
+  
+  # Recalculate distance matrix
+  dist_mat <- vegdist(group_matrix, method = "bray")
+  
+  # Match metadata
+  group_samples <- group_samples %>%
+    filter(Sample %in% rownames(group_matrix)) %>%
+    arrange(match(Sample, rownames(group_matrix)))
+  
+  # Run PERMANOVA
+  adonis2(dist_mat ~ SampleFamily, data = group_samples, permutations = 999)
+})
+
+names(results) <- foraging_groups
+
+results$`Herbivore/Detritivore`
+results$`Invertivore/Piscivore`
+results$`Invertivore`
+results$`Planktivore`
+
+
+sapply(results, function(res) { #just get the p-values
+  if (inherits(res, "anova")) res$`Pr(>F)`[1] else NA
+})
+
+###how much does island influence variation in microbiome?
+
+##re-running with only a subset of the data with island overlaps
+islanddata<-read_excel("Japan24_Full_042425.xlsx", sheet="Island")
+islandmeta<-read_excel("Japan24_Full_042425.xlsx", sheet="IslandInfo")
+
+clean_islanddata <- islanddata %>% #sample as rownames, bact as columns
+  column_to_rownames("Sample")
+
+#creating distance matrix
+dist_mx <- vegdist(clean_islanddata, method="bray")
+print(as.matrix(dist_mx))
+
+#permanova
+adonis_result4<-adonis2(dist_mx~Island, data=islandmeta, permutations=999 )
+print(adonis_result4)
+
+###how much does site influence variation in microbiome?
+
+#permanova
+adonis_result5<-adonis2(distance_matrix~Site, data=binfo_matched, permutations=999 )
+print(adonis_result5)
+
+#pairwise permanova
+pairwise_results4<-pairwise.adonis(distance_matrix,factors=info$Site, p.adjust.m="BH")
+print(pairwise_results4)
+write.csv(pairwise_results4, file = "pairwise_results_site.csv", row.names = FALSE)
+
+###does sample ecology (schooling) behavior influence anything?
+
+#permanova
+adonis_result6<-adonis2(distance_matrix~SampleEcology, data=binfo_matched, permutations=999)
+print(adonis_result6)
+
+#pairwise permanova
+pairwise_results5<- pairwise.adonis(distance_matrix,factors=binfo_matched$SampleEcology, p.adjust.m="BH")
+print(pairwise_results5)
+
+#####metagenomic functioning#####
+
+#set working directory
+setwd("/Users/karatitus/Documents/Rice/Japan/JapanSeqFiles/TitusWhole16SVersion1")
+
+#importing from terminal picrust2
+ko_table <- read.table(gzfile("picrust2_out_pipeline/KO_metagenome_out/pred_metagenome_unstrat.tsv.gz"), 
+                       header = TRUE, 
+                       sep = "\t", 
+                       row.names = 1)
+
+pathways_table <- read.table(gzfile("picrust2_out_pipeline/pathways_out/path_abun_unstrat.tsv.gz"), 
+                             header = TRUE, 
+                             sep = "\t", 
+                             row.names = 1)
+
+#check tables
+head(ko_table) #checking that rows are KOs with Ids
+head(pathways_table)
+dim(ko_table) #check dimensions, one of the numbers should be the same for both
+dim(pathways_table)
+
+#normalize since want to compare across samples - abundances relative 
+#make each column sum to 1 (relative abundance)
+ko_table_rel <- sweep(ko_table, 2, colSums(ko_table), FUN = "/")
+pathways_table_rel <- sweep(pathways_table, 2, colSums(pathways_table), FUN = "/")
+
+#multiply by 100 if prefer that
+ko_table_rel <- ko_table_rel * 100
+pathways_table_rel <- pathways_table_rel * 100
+
+#remove columns with all 0s which have led to NA or NaN
+pathways_table_rel_clean <- pathways_table_rel[, colSums(is.na(pathways_table_rel)) == 0]
+
+info <- as.data.frame(info) #changing from tibble to data frame
+rownames(info)<- info$Sample #getting sample names to match
+
+#getting metadata 'info' and pathways_table_rel_clean to have same # samples
+setdiff(colnames(pathways_table_rel_clean), rownames(info)) #samples in pathways but not metadata
+setdiff(rownames(info), colnames(pathways_table_rel_clean)) #samples in metadata but not pathways
+pathways_matched <- pathways_table_rel_clean[, intersect_samples]
+info_matched <- info[intersect_samples, ] #subset pathways and metadata to only shared samples
+all(colnames(pathways_matched) == rownames(info_matched)) #confirm match
+
+visualizing - top 10 most abundant pathways
+library(tidyverse)
+install.packages('pheatmap')
+library(pheatmap)
+library(tibble)
+library(dplyr)
+
+# Summarize mean abundance across samples
+top_pathways <- pathways_table_rel_clean %>%
+  rowMeans() %>%
+  sort(decreasing = TRUE) %>%
+  head(10)
+
+# Turn into a dataframe for ggplot
+top_pathways_df <- data.frame(
+  Pathway = names(top_pathways),
+  Abundance = top_pathways)
+
+# barPlot with top 10 predicted metabolic pathways
+ggplot(top_pathways_df, aes(x = reorder(Pathway, Abundance), y = Abundance)) +
+  geom_bar(stat = "identity") +
+  coord_flip() +
+  labs(x = "Pathway", y = "Mean Relative Abundance (%)", 
+       title = "Top 10 Predicted Metabolic Pathways") +
+  theme_minimal()
+
+# Heatmap with the full pathways table to just top 10 pathways
+heatmap_data <- pathways_matched[rownames(pathways_matched) %in% names(top_pathways), ]
+heatmap_data <- t(heatmap_data)
+annotation_col <- info_matched[rownames(heatmap_data), "SampleFamily", drop = FALSE]
+annotation_col[] <- lapply(annotation_col, as.factor)
+family_colors <- setNames(colorRampPalette(brewer.pal(8, "Dark2"))(length(families)), families)
+annotation_colors <- list(SampleFamily = family_colors)
+
+pheatmap(heatmap_data,
+         scale = "row",
+         annotation_row = annotation_col,  # <-- switch from annotation_col to annotation_row
+         annotation_colors = annotation_colors,
+         show_rownames = FALSE,
+         clustering_distance_rows = "euclidean",
+         clustering_distance_cols = "euclidean",
+         clustering_method = "complete",
+         fontsize_col = 5,
+         fontsize_row = 6,
+         fontsize = 8,
+         main = "Top 10 Pathways Across Samples (by SampleFamily)")
+
+#ordination plot - patterns across all samples based on function
+# PCA on all pathways
+pca <- prcomp(t(pathways_table_rel_clean), scale. = TRUE)
+biplot(pca)
+
+#PCA on only 'important' pathways
+scores <- as.data.frame(pca$x)
+loadings <- as.data.frame(pca$rotation)
+# Rank pathways by importance on PC1
+top_pathways_PC1 <- loadings %>%
+  mutate(abs_PC1 = abs(PC1)) %>%
+  arrange(desc(abs_PC1)) %>%
+  head(20)  # pick top 20 pathways
+# Assuming scores already exists
+scores$SampleID <- rownames(scores)
+#align sample numbers
+info_matched <- info_matched %>% 
+  tibble::rownames_to_column(var = "SampleID")
+scores <- left_join(scores, info_matched, by = "SampleID")
+arrow_multiplier <- 20  # Change arrow size here
+
+#pca plot
+ggplot(scores, aes(x = PC1, y = PC2, color = SampleFamily)) +
+  geom_point(size = 3, alpha = 0.9) +  # Samples colored by SampleFamily
+  geom_segment(data = top_pathways_PC1, 
+               aes(x = 0, y = 0, xend = PC1 * arrow_multiplier, yend = PC2 * arrow_multiplier), 
+               arrow = arrow(length = unit(0.3, "cm")), color = "red", inherit.aes = FALSE) +
+  geom_text(data = top_pathways_PC1, 
+            aes(x = PC1 * arrow_multiplier, y = PC2 * arrow_multiplier, label = rownames(top_pathways_PC1)), 
+            size = 2, vjust = 1.5, inherit.aes = FALSE) +
+  labs(x = "PC1", y = "PC2", title = "PCA of Pathway Profiles Colored by SampleFamily") +
+  theme_minimal() +
+  theme(
+    legend.title = element_text(size = 9),
+    legend.text = element_text(size = 7),
+    legend.key.size = unit(0.5, "lines"),
+    legend.position = "right"  # or "bottom"
+  )
+
+#creating new for stats
+top_pathways <- names(sort(apply(pathways_table_rel_clean, 1, var), decreasing = TRUE))[1:20]
+# Transpose so samples are rows
+top_pathways_df <- t(pathways_table_rel_clean[top_pathways, ])
+top_pathways_df <- as.data.frame(t(pathways_table_rel_clean[top_pathways, ]))
+top_pathways_df$SampleID <- rownames(top_pathways_df)
+
+top_pathways_df <- top_pathways_df %>% #rownames to column head
+  rownames_to_column(var = "Sample")
+
+combined_df <- top_pathways_df %>% #left join
+  left_join(info_matched,by = "Sample") %>%
+  drop_na() #remove any rows with NAs
+
+rownames(top_pathways_df) <- top_pathways_df$Sample #making Sample row.names
+top_pathways_df$Sample <- NULL #removing column Sample
+top_pathways_df$SampleID <- NULL #removing column SampleID
+
+top_pathways_df <- top_pathways_df %>%
+  rownames_to_column(var = "Sample") #making Sample a column
+
+top_pathways_df_filtered <- top_pathways_df %>% #keep only samples that are in combined_df
+  filter(Sample %in% combined_df$Sample)
+
+top_pathways_df_filtered <- top_pathways_df_filtered %>%
+  column_to_rownames(var = "Sample") #resetting row.names
+
+distance_matrix <- vegdist(top_pathways_df_filtered, method="bray")
+
+#are there significant differences in the major pathways across SampleForaging
+
+#permanova
+adonis_path<-adonis2(distance_matrix~SampleForaging, data=info_matched, permutations = 999)
+print(adonis_path)
+
+#pairwise permanova
+pairwise_path1<-pairwise.adonis(distance_matrix,factors=info_matched$SampleForaging, p.adjust.m="BH")
+print(pairwise_path1)
+write.csv(pairwise_path1, file = "pairwise_results_pathwaysforaging.csv", row.names = FALSE)
+
+#are there significant differences in the major pathways across SampleForaging
+
+#permanova
+adonis_path2<-adonis2(distance_matrix~SampleFamily, data=info_matched, permutations = 999)
+print(adonis_path2)
+
+#pairwise permanova
+pairwise_path2<-pairwise.adonis(distance_matrix,factors=info_matched$SampleFamily, p.adjust.m="BH")
+print(pairwise_path2)
+write.csv(pairwise_path2, file = "pairwise_results_pathwaysfamily.csv", row.names = FALSE)
+
+library(dplyr)
+library(tidyr)
+
+pathway_cols <- combined_df %>% # Identify the pathway columns — assume they are all numeric
+  select(where(is.numeric)) %>%
+  colnames()
+
+pathway_cols <- pathway_cols %>%
+  select(-Distance)
+
+plot_df <- combined_df %>% # Keep only relevant metadata and pathways
+  select(Sample, SampleForaging, all_of(pathway_cols)) %>%
+  pivot_longer(
+    cols = all_of(pathway_cols),
+    names_to = "Pathway",
+    values_to = "Abundance"
+  )
+
+
+#####phylogeny data#####
+
+install.packages("geiger")
+library(geiger)
+require(ape)
+require(phytools)
+require(geiger)
+
+##Read in data make sure that you dont have duplicate rownames and make sure species names match the names in the tree including underscores!
+bact_df <- read_excel("bact_df_zero.xlsx")
+data <- read_excel("Japan24Mapping_Evans.xlsx", sheet="Metadata")
+data$SampleSpecies <- gsub(" ", "_", data$SampleSpecies)  # Replace spaces with underscores
+
+#downloading and loading in tree
+download.file("https://example.com/path/RelTime_IQTREE_withPlecto_newick.tre_pruned.tre", 
+              destfile = "RelTime_IQTREE_withPlecto_newick.tre_pruned.tre", 
+              mode = "wb")  # Use "wb" for binary files
+tree<- read.tree("actinopt_12k_treePL.tre")
+tree
+
+#summarizing
+data_pruned <- data %>%
+  group_by(SampleSpecies) %>%
+  summarise(across(where(is.numeric), \(x) mean(x, na.rm = TRUE)))
+
+setdiff(bact_df$SampleSpecies, data_pruned$SampleSpecies)  # Species in bact_df but not in data_pruned
+setdiff(data_pruned$SampleSpecies, bact_df$SampleSpecies)  # Species in data_pruned but not in bact_df
+
+bact_df$SampleSpecies <- gsub(" ", "_", bact_df$SampleSpecies)  # Convert spaces to underscores
+data_pruned$SampleSpecies <- gsub(" ", "_", data_pruned$SampleSpecies)
+
+bact_df$SampleSpecies <- tolower(bact_df$SampleSpecies)  # Standardize to lowercase
+data_pruned$SampleSpecies <- tolower(data_pruned$SampleSpecies)
+
+setdiff(bact_df$SampleSpecies, data_pruned$SampleSpecies)
+
+#joining into whole dataset
+bact_df <- bact_df %>%
+  left_join(data_pruned, by = "SampleSpecies")
+metadata <- data %>% #make sure SampleSpecies is formatted the same
+  left_join(data_pruned, by = "SampleSpecies")
+
+#STATS WITH PHYLOGENY DATA
+
+#preparing data
+metadata_samples <- metadata$SampleID
+transpose_samples <- rownames(transpose)
+missing_in_transpose <- setdiff(metadata_samples, transpose_samples)
+print(missing_in_transpose)
+missing_in_metadata <- setdiff(transpose_samples, metadata_samples)
+print(missing_in_metadata)
+metadata <- metadata %>% filter (SampleID %in% transpose_samples)
+
+#which microbes are most linked to phylogenetic distance?
+
+#preparing dataset
+bdf <- read_excel("Japan24Mapping_Evans.xlsx", sheet="Sheet1")
+bdf_summary <- bdf %>%
+  group_by(SampleSpecies) %>%
+  summarise(across(where(is.numeric), mean, na.rm=TRUE))
+bdf_summary <- as.data.frame(bdf_summary)
+rownames(bdf_summary) <- bdf_summary$SampleSpecies
+bdf_summary <- bdf_summary[, !colnames(bdf_summary) %in% "SampleSpecies"]
+
+#phylogenetic generalized least squares (pgls) - how microbe abundance varies across species
+install.packages("caper")
+library(caper)
+
+#need pruned tree and object with SampleSpecies that match w/ microbe data
+comparative_data <- comparative.data(pruned_tree, bdf_summary, names.col= "SampleSpecies", vcv=TRUE, vcv.dim=2)
+
+#rung pgls for a singl microbial taxon
+pgls_model <- pgls(Vibrio_ponticus.75 ~ phylogeny, data = comparative_data, lambda = "ML")
+summary(pgls_model)
+
+#run pgls for all microbes and identify significant associations
+results <- data.frame(Taxon = colnames(bdf_summary)[-1], Estimate = NA, P_Value = NA)
+
+for (i in 2:ncol(bdf)) {  # Loop through microbial taxa columns
+  taxon <- colnames(bdf)[i]
+  model <- try(pgls(as.formula(paste(taxon, "~ phylogeny")), data = comparative_data, lambda = "ML"), silent = TRUE)
+  
+  if (!inherits(model, "try-error")) {
+    results$Estimate[i-1] <- summary(model)$coefficients[2,1]  # Coefficient estimate
+    results$P_Value[i-1] <- summary(model)$coefficients[2,4]  # P-value
+  }
+}
+
+# Filter significant taxa (adjust for multiple testing if needed)
+significant_taxa <- results[results$P_Value < 0.05, ]
+significant_taxa
+
+#false discovery rate (fdr) correction
+results$Adjusted_P <- p.adjust(results$P_Value, method = "fdr")
+significant_taxa <- results[results$Adjusted_P < 0.05, ]
+
+
+#is there a correlation b/w phylo distance and microbiome similarity?
+
+#mantel test to assess correlation b/w distance matrices - positive r means more phylogenetically related species have similar microbiomes
+distance_matrix <- vegdist(transpose, method = "bray")
+phylo_dist <- dist(metadata$Distance.y, method= "euclidean")
+all(rownames(distance_matrix) %in% rownames(bact_df))
+mantel_result <- mantel(distance_matrix, phylo_dist, method = "spearman", permutations = 999)
+print(mantel_result)
+
+#finding predictors of overal phylogenetic distance
+install.packages(randomForest)
+library(randomForest)
+matching_samples <- intersect(rownames(transpose), metadata$SampleID)
+microbial_abundance_matrix <- transpose[matching_samples, ]
+phylogeny_data <- metadata %>% filter(SampleID %in% matching_samples)
+rf_data <- cbind(phylogeny_data$Distance.y, microbial_abundance_matrix)
+colnames(rf_data)[1] <- "Phylogeny"
+library(randomForest)
+taxonomy <- read_excel("Japan24Mapping_Evans.xlsx", sheet="Taxonomy")
+taxonomy$Best_Taxon <- ifelse(!is.na(taxonomy$Species), taxonomy$Species, 
+                              ifelse(!is.na(taxonomy$Genus), paste0(taxonomy$Genus, "_sp"), 
+                                     ifelse(!is.na(taxonomy$Family), paste0(taxonomy$Family, "_fam"),
+                                            ifelse(!is.na(taxonomy$Order), paste0(taxonomy$Order, "_ord"), 
+                                                   ifelse(!is.na(taxonomy$Class), paste0(taxonomy$Class, "_class"),
+                                                          ifelse(!is.na(taxonomy$Phylum), paste0(taxonomy$Phylum, "_phy"), 
+                                                                 taxonomy$otu))))))  # Keep OTU ID if no taxonomy is available
+colnames(rf_data)[-1] <- taxonomy$Best_Taxon[match(colnames(rf_data)[-1],taxonomy$otu)]
+colnames(rf_data) <- make.names(colnames(rf_data), unique = TRUE)
+rf_data_transformed <- log1p(rf_data) #b/c abundance data is highly skewed
+rf_model <- randomForest(phylogeny_data.Distance.y ~ ., data = rf_data_transformed, importance = TRUE)
+print(rf_model)
+
+# Check which microbes are most important
+importance(rf_model)
+importance_df <- as.data.frame(importance(rf_model))
+importance_df <- importance_df[order(-importance_df$'%IncMSE'),]
+head(importance_df, 10)
+
+#statistical significance
+install.packages("randomForestExplainer")
+library(randomForestExplainer)
+important_vars <- measure_importance(rf_model)
+
+#####Shannon Diversity Analyses 6/24/25#####
+library(vegan)
+
+bact_counts <- read_excel("Japan24_SamplexBacterialColumnsRawReadsSHORT_BactOnly_050925.xlsx", sheet="Data")
+metadata <- read_excel("Japan24_SamplexBacterialColumnsRawReadsSHORT_BactOnly_050925.xlsx", sheet="Meta")
+str(bact_counts)
+count_only <- bact_counts %>% select(-SampleID)
+
+shannon_values <- diversity(count_only, index = "shannon")
+shapiro.test(shannon_df$Shannon)
+shannon_df <- bact_counts %>%
+  select(SampleID) %>%
+  mutate(Shannon = shannon_values) %>%
+  left_join(metadata, by = "SampleID")
+
+shannon_df$SampleFamily <- as.factor(shannon_df$SampleFamily)
+
+kruskal.test(Shannon ~ SampleFamily, data = shannon_df)
+library(FSA)
+dunnTest(Shannon ~ SampleFamily, data = shannon_df, method = "bh")
+
+ggplot(shannon_df, aes(x = SampleFamily, y = Shannon)) +
+  geom_boxplot() +
+  theme_classic() +
+  labs(x = "Fish Family", y = "Shannon Diversity Index") +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1))
+
+#####Stable Isotope Analyses#####
+
+#set working directory
+setwd("/Users/karatitus/Documents/Rice/Japan/Japan R Files")
+
+#installing packages
+install.packages("tidyverse")
+install.packages("purrr")
+install.packages("vegan")
+
+library(readxl)
+library(tidyverse)
+library(dplyr)
+library(vegan)
+library(stringr)
+library(ggplot2)
+
+#before new datasets
+rawsi<-read_excel("Japan24_SI_090525.xlsx", sheet = "Raw SI")
+meta<-read_excel("Japan24_SI_090525.xlsx", sheet = "Metadata")
+#group replicates by stripping the "-1", "-2", "-3", etc.
+isotope_data <- rawsi %>%
+  mutate(SampleGroup = sub("-\\d+$", "", `Sample Name`)) %>%
+  group_by(SampleGroup) %>%
+  summarise(
+    mean_d15N = mean(`δ15N (‰, Air)`, na.rm = TRUE),
+    mean_N_wt = mean(`[N] wt %`, na.rm = TRUE),
+    mean_C_wt = mean(`[C] wt%`, na.rm = TRUE),
+    mean_CN_ratio = mean(`C/N`, na.rm = TRUE),
+    .groups = 'drop'
+  )
+write.csv(isotope_data, "SI_summary.csv", row.names=FALSE)
+#cleaning up datasets
+isotope_data <- isotope_data %>%
+  mutate(SampleGroup = str_replace(SampleGroup, "^JE(\\d+)$", function(x) {
+    sprintf("JE%03d", as.numeric(str_extract(x, "\\d+")))
+  }))
+meta$FishID <- gsub("_", "", meta$FishID) #just in case
+isotope_data$FishID <- sub("-.*", "", isotope_data$FishID)
+common_samples <- intersect(meta$'FishID', isotope_data$'FishID')
+meta_filtered <- meta %>% filter(FishID %in% common_samples)
+isotope_filtered <- isotope_data %>% filter(FishID %in% common_samples)
+
+
+#reading in datasheets
+rawsi<-read_excel("Japan24_TPCalc_100225.xlsx", sheet = "Summary")
+meta<-read_excel("Japan24_TPCalc_100225.xlsx", sheet = "Metadata")
+
+joined_data <- inner_join(rawsi, meta, by = "SampleID")
+write.csv(joined_data, "joined.csv", row.names=FALSE)
+
+#stats on stable isotope
+
+#summary stats
+summary_Family <- joined_data %>%
+  group_by(SampleFamily.x) %>%
+  summarise(
+    n = n(),                                 # number of observations
+    mean_AVETP = mean(AVETP, na.rm = TRUE),  # mean value
+    sd_AVETP = sd(AVETP, na.rm = TRUE),      # standard deviation
+    se_AVETP = sd_AVETP / sqrt(n)            # standard error
+  ) %>%
+  arrange(desc(mean_AVETP))
+write.csv(summary_Family, "AVETP_Family_100625.csv", row.names=FALSE)
+
+summary_Foraging <- joined_data %>%
+  group_by(SampleForaging.x) %>%
+  summarise(
+    n = n(),                                 # number of observations
+    mean_AVETP = mean(AVETP, na.rm = TRUE),  # mean value
+    sd_AVETP = sd(AVETP, na.rm = TRUE),      # standard deviation
+    se_AVETP = sd_AVETP / sqrt(n)            # standard error
+  ) %>%
+  arrange(desc(mean_AVETP))
+write.csv(summary_Foraging, "AVETP_Foraging_100625.csv", row.names=FALSE)
+
+ggplot(joined_data, aes(x = SampleForaging.x, y = AVETP, fill = SampleForaging.x)) +
+  geom_violin(trim = FALSE, alpha = 0.5) +
+  geom_boxplot(width = 0.1, outlier.shape = NA) +
+  theme_classic() +
+  labs(y = "Average Trophic Position", x = "Foraging Group") +
+  theme(
+    legend.position = "none",
+    axis.text.x = element_text(size = 8, angle = 45, hjust = 1)  # 👈 smaller & angled labels
+  )
+
+#stats treating foraging group as categorical - regression
+# Make sure it's a factor
+joined_data$SampleForaging.x <- as.factor(joined_data$SampleForaging.x)
+
+# Run regression (equivalent to one-way ANOVA)
+lm_model <- lm(AVETP ~ SampleForaging.x, data = joined_data)
+summary(lm_model)
+
+install.packages("emmeans")
+library(emmeans)
+emmeans(lm_model, pairwise ~ SampleForaging.x, adjust = "tukey")
+
+
+#####SI w/ microbiome data#####
+#using transpose from earlier
+rawsi<-read_excel("Japan24_TPCalc_100225.xlsx", sheet = "Summary")
+meta<-read_excel("Japan24_TPCalc_100225.xlsx", sheet = "Metadata")
+
+library(dplyr)
+
+joined_data <- inner_join(
+  transpose,
+  rawsi,
+  by = c("otu" = "SampleID")
+)
+
+#checking which samples got dropped
+setdiff(transpose$otu, rawsi$SampleID)
+
+write.csv(joined_data, "bact_si_013026.csv")
+
+#preparing data for stats
+joined_data2 <- joined_data %>% #making sure no NAs
+  filter(!is.na(AVETP))
+
+comm <- joined_data2 %>% #extracting microbe community data
+  select(where(is.numeric), -AVETP) %>%
+  as.matrix()
+
+meta <- joined_data2 %>%
+  select(AVETP)
+
+comm_rel <- decostand(comm, method = "total")
+dist_bc <- vegdist(comm_rel, method = "bray")
+
+#“Do microbiomes change along a trophic gradient?” - SI is continuous
+
+adonis_cont <- adonis2(
+  dist_bc ~ AVETP,
+  data = meta,
+  permutations = 999
+)
+adonis_cont
+
